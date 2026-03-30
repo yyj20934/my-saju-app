@@ -3,6 +3,9 @@ import datetime
 import os
 import time
 import io
+import threading
+import smtplib
+from email.message import EmailMessage
 import google.generativeai as genai
 from lunar_python import Solar, Lunar
 from fpdf import FPDF
@@ -194,85 +197,16 @@ def generate_word(name, pillars, log_text, chapters):
         doc.add_heading(title, level=1)
         doc.add_paragraph(content)
         doc.add_page_break()
-    return doc
+    
+    doc_io = io.BytesIO()
+    doc.save(doc_io)
+    return doc_io.getvalue()
 
 # ==========================================
-# 4. Streamlit 모바일 UI
+# 4. 백그라운드 이메일 전송 스레드 함수
 # ==========================================
-st.set_page_config(page_title="모바일 AI 명리학", layout="centered", initial_sidebar_state="expanded")
-
-st.title(f"📱 {CURRENT_YEAR}년 AI 정밀 명리학")
-st.markdown("휴대폰에서 직접 사주를 분석하고 리포트를 다운로드하세요.")
-
-# 1. 사이드바 (설정)
-with st.sidebar:
-    st.header("🔑 시스템 설정")
-    api_key = st.text_input("Google API Key 입력", type="password")
-    target_model = st.selectbox("AI 모델", ['gemini-2.5-flash', 'gemini-1.5-flash', 'gemini-pro'])
-
-# 2. 내담자 정보 입력 (모바일 화면에 맞게 배치)
-st.subheader("👤 내담자 정보")
-col1, col2 = st.columns(2)
-with col1:
-    name = st.text_input("성명", "홍길동")
-with col2:
-    gender = st.selectbox("성별", ["남성", "여성"])
-
-col3, col4, col5 = st.columns([2, 1, 1])
-with col3: cal_type = st.selectbox("역법", ["양력", "음력"])
-with col4:
-    y = st.selectbox("년", range(1950, 2026), index=40)
-    m = st.selectbox("월", range(1, 13))
-with col5:
-    d = st.selectbox("일", range(1, 32))
-
-st.markdown("---")
-is_unknown = st.checkbox("태어난 시간을 모릅니다 (삼주 분석)")
-
-if not is_unknown:
-    col6, col7, col8 = st.columns([1, 1, 2])
-    with col6: hr = st.selectbox("시", range(0, 24), index=12)
-    with col7: mi = st.selectbox("분", range(0, 60), index=30)
-    with col8: city = st.selectbox("출생 도시", list(CITY_LONGITUDE.keys()))
-else:
-    hr, mi, city = 0, 0, "서울 (127.0°)"
-
-# 3. 옵션 및 추가 질문
-st.subheader("📝 리포트 설정")
-report_type = st.radio("분석 유형", ["기본 요약 리포트 (약 10페이지)", "프리미엄 정밀 리포트 (약 80페이지)"])
-file_format = st.radio("저장 형식", ["PDF 문서 (.pdf)", "Word 문서 (.docx)"])
-
-with st.expander("❓ 추가 질문 (선택사항)"):
-    st.write("궁금한 점을 구체적으로 적어주시면 부록에 추가됩니다.")
-    q1 = st.text_input("질문 1")
-    q2 = st.text_input("질문 2")
-    q3 = st.text_input("질문 3")
-
-if not os.path.exists(FONT_FILE):
-    st.error(f"⚠️ 서버에 폰트 파일({FONT_FILE})이 없습니다. PDF 한글이 깨질 수 있습니다.")
-
-# 4. 실행
-if st.button("🔮 운세 리포트 생성 시작", use_container_width=True):
-    if not api_key:
-        st.warning("사이드바에 API Key를 입력해주세요.")
-        st.stop()
-
-    is_premium = "프리미엄" in report_type
-    cal_value = "lunar" if cal_type == "음력" else "solar"
-    
-    progress_bar = st.progress(0)
-    status_text = st.empty()
-    
+def background_task(api_key, target_model, is_premium, user_info, questions, file_format, sender_email, sender_pw, receiver_email):
     try:
-        status_text.text("진태양시/야자시 정밀 계산 중...")
-        pillars_data = calculate_precise_saju(y, m, d, hr, mi, cal_value, city, is_unknown)
-        
-        user_info = {
-            "name": name, "gender": gender,
-            "birth_desc": f"{cal_type} {y}년 {m}월 {d}일" + (" (시간모름)" if is_unknown else f" {hr}:{mi}"),
-            "pillars": pillars_data, "calc_log": pillars_data['log']
-        }
-
         topics = [
             ("1. 본원(本元) 분석", "타고난 그릇과 내면"), ("2. 2026년 대운/세운", "병오년과의 상호작용"),
             ("3. 재물운 포트폴리오", "투자 및 금전 관리"), ("4. 직업/사업 전략", "커리어 방향성"),
@@ -285,50 +219,126 @@ if st.button("🔮 운세 리포트 생성 시작", use_container_width=True):
         ]
 
         chapters = []
-        total_steps = len(topics) + 1
-        
-        for i, (title, prompt) in enumerate(topics):
-            status_text.text(f"[{i+1}/{total_steps}] AI 집필 중: {title}...")
+        for title, prompt in topics:
             content = get_ai_consultation(api_key, target_model, title, prompt, user_info, is_premium)
             chapters.append((title, content))
-            progress_bar.progress((i + 1) / total_steps)
             time.sleep(1)
 
-        # 추가 질문
-        questions = [q for q in [q1, q2, q3] if q.strip()]
+        # 추가 질문 처리
         if questions:
-            status_text.text(f"추가 질문 {len(questions)}건 분석 중...")
             custom_content = ""
             for idx, q in enumerate(questions, 1):
                 ans = get_ai_consultation(api_key, target_model, f"질문 {idx}", f"질문: '{q}'\n사주 명식을 근거로 답변.", user_info, True)
                 custom_content += f"Q{idx}. {q}\n\n[답변]\n{ans}\n\n{'='*50}\n\n"
             chapters.append(("부록. 추가 요청 사항", custom_content))
 
-        status_text.text("파일 생성 중...")
-        
-        # 다운로드 버튼 제공 (스트림릿은 폴더 선택 대신 브라우저 다운로드를 사용함)
+        # 파일 생성
+        name = user_info['name']
         filename_base = f"{name}_2026_{'VIP' if is_premium else 'Basic'}_Report"
         
         if "PDF" in file_format:
             pdf = PremiumReportPDF(FONT_FILE)
-            pdf.add_cover(name, pillars_data, pillars_data['log'])
+            pdf.add_cover(name, user_info['pillars'], user_info['calc_log'])
             for title, content in chapters: pdf.add_chapter(title, content)
-            
-            pdf_bytes = pdf.output(dest='S').encode('latin-1')
-            
-            status_text.success("✅ 리포트 생성 완료! 아래 버튼을 눌러 저장하세요.")
-            st.download_button(label="📥 PDF 다운로드", data=pdf_bytes, file_name=f"{filename_base}.pdf", mime="application/pdf", use_container_width=True)
-            
-        else: # Word
-            doc = generate_word(name, pillars_data, pillars_data['log'], chapters)
-            doc_io = io.BytesIO()
-            doc.save(doc_io)
-            doc_io.seek(0)
-            
-            status_text.success("✅ 리포트 생성 완료! 아래 버튼을 눌러 저장하세요.")
-            st.download_button(label="📥 Word 다운로드", data=doc_io, file_name=f"{filename_base}.docx", mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document", use_container_width=True)
-            
-        progress_bar.empty()
+            file_bytes = pdf.output(dest='S').encode('latin-1')
+            filename = f"{filename_base}.pdf"
+            subtype = 'pdf'
+        else:
+            file_bytes = generate_word(name, user_info['pillars'], user_info['calc_log'], chapters)
+            filename = f"{filename_base}.docx"
+            subtype = 'vnd.openxmlformats-officedocument.wordprocessingml.document'
+
+        # 이메일 전송
+        msg = EmailMessage()
+        msg['Subject'] = f"[{CURRENT_YEAR}년 신년운세] {name} 님의 정밀 명리학 리포트가 도착했습니다."
+        msg['From'] = sender_email
+        msg['To'] = receiver_email
+        msg.set_content(f"안녕하세요!\n\n요청하신 2026년 {name} 님의 정밀 명리학 분석 리포트가 완성되었습니다.\n첨부파일을 확인해 주세요.\n\n감사합니다.")
+        
+        msg.add_attachment(file_bytes, maintype='application', subtype=subtype, filename=filename)
+
+        with smtplib.SMTP_SSL('smtp.gmail.com', 465) as smtp:
+            smtp.login(sender_email, sender_pw)
+            smtp.send_message(msg)
 
     except Exception as e:
-        st.error(f"오류 발생: {str(e)}")
+        print(f"백그라운드 에러 발생: {str(e)}")
+
+# ==========================================
+# 5. Streamlit 모바일 UI
+# ==========================================
+st.set_page_config(page_title="모바일 AI 명리학 (이메일 발송)", layout="centered", initial_sidebar_state="expanded")
+
+st.title(f"📧 {CURRENT_YEAR}년 운세 이메일 발송")
+st.markdown("접수 후 브라우저를 닫고 다른 일을 하시면, 완성된 리포트가 이메일로 도착합니다!")
+
+# 사이드바 (서버/관리자 설정)
+with st.sidebar:
+    st.header("⚙️ 관리자 설정")
+    api_key = st.text_input("Google API Key", type="password")
+    target_model = st.selectbox("AI 모델", ['gemini-2.5-flash', 'gemini-2.0-flash-exp', 'gemini-1.5-flash', 'gemini-1.5-pro', 'gemini-pro'])
+    st.markdown("---")
+    st.subheader("발송용 이메일 설정 (Gmail)")
+    sender_email = st.text_input("보내는 사람 Gmail 계정")
+    sender_pw = st.text_input("Gmail 앱 비밀번호", type="password", help="구글 계정 관리 > 보안 > 앱 비밀번호에서 생성한 16자리 영문")
+
+# 내담자 정보
+st.subheader("👤 내담자 정보")
+col1, col2 = st.columns(2)
+with col1: name = st.text_input("성명", "홍길동")
+with col2: gender = st.selectbox("성별", ["남성", "여성"])
+
+col3, col4, col5 = st.columns([2, 1, 1])
+with col3: cal_type = st.selectbox("역법", ["양력", "음력"])
+with col4: y = st.selectbox("년", range(1950, 2026), index=40)
+with col5: d = st.selectbox("일", range(1, 32))
+m = st.selectbox("월", range(1, 13)) # 공간 부족으로 별도 배치
+
+st.markdown("---")
+is_unknown = st.checkbox("태어난 시간을 모릅니다 (삼주 분석)")
+if not is_unknown:
+    col6, col7, col8 = st.columns([1, 1, 2])
+    with col6: hr = st.selectbox("시", range(0, 24), index=12)
+    with col7: mi = st.selectbox("분", range(0, 60), index=30)
+    with col8: city = st.selectbox("출생 도시", list(CITY_LONGITUDE.keys()))
+else:
+    hr, mi, city = 0, 0, "서울 (127.0°)"
+
+# 옵션 및 수신 정보
+st.subheader("📬 수신 정보 및 옵션")
+receiver_email = st.text_input("결과를 받을 이메일 주소를 입력하세요 (필수)", placeholder="example@gmail.com")
+report_type = st.radio("분석 유형", ["프리미엄 정밀 리포트 (약 80페이지)", "기본 요약 리포트 (약 10페이지)"])
+file_format = st.radio("첨부파일 형식", ["PDF 문서 (.pdf)", "Word 문서 (.docx)"])
+
+with st.expander("❓ 추가 질문 (선택사항)"):
+    q1 = st.text_input("질문 1")
+    q2 = st.text_input("질문 2")
+    q3 = st.text_input("질문 3")
+
+# 실행 버튼
+if st.button("🚀 접수하고 이메일로 받기", use_container_width=True):
+    # 필수값 검증
+    if not api_key: st.error("사이드바에 API Key를 입력해야 합니다."); st.stop()
+    if not sender_email or not sender_pw: st.error("사이드바에 보내는 사람(서버) 이메일 정보가 설정되지 않았습니다."); st.stop()
+    if not receiver_email: st.error("결과를 받을 이메일 주소를 입력해주세요."); st.stop()
+    
+    # 만세력 1차 계산 (사용자에게 접수 확인을 위해 미리 연산)
+    cal_value = "lunar" if cal_type == "음력" else "solar"
+    is_premium = "프리미엄" in report_type
+    pillars_data = calculate_precise_saju(y, m, d, hr, mi, cal_value, city, is_unknown)
+    
+    user_info = {
+        "name": name, "gender": gender,
+        "birth_desc": f"{cal_type} {y}년 {m}월 {d}일" + (" (시간모름)" if is_unknown else f" {hr}:{mi}"),
+        "pillars": pillars_data, "calc_log": pillars_data['log']
+    }
+    
+    questions = [q for q in [q1, q2, q3] if q.strip()]
+
+    # 스레드(백그라운드)로 넘기고, 화면에는 즉시 성공 메시지 띄우기
+    thread = threading.Thread(target=background_task, args=(api_key, target_model, is_premium, user_info, questions, file_format, sender_email, sender_pw, receiver_email))
+    thread.daemon = True
+    thread.start()
+
+    st.success("🎉 **접수가 완료되었습니다!**\n\n지금 브라우저를 닫거나 다른 앱으로 이동하셔도 좋습니다. 약 **5~10분 뒤** 입력하신 이메일함을 확인해 주세요.")
+    st.balloons()
